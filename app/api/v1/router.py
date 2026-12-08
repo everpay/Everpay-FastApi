@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends
 from app.core.auth import get_current_user
 from app.providers.registry import PROVIDER_COVERAGE
+from app.payments.router import router as payments_router
 
 router = APIRouter()
 
@@ -13,3 +14,5 @@ async def who_am_i(user: dict = Depends(get_current_user)):
 async def provider_catalog(user: dict = Depends(get_current_user)):
     """Authenticated, read-only view of adapter implementation and activation boundaries."""
     return {"providers": PROVIDER_COVERAGE, "payment_execution_enabled": False}
+
+router.include_router(payments_router)
