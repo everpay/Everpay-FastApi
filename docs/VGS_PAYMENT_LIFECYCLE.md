@@ -12,6 +12,19 @@ This release adds a narrow, secure boundary around the existing OS VGS Collect p
 
 The VGS vault ID/environment are public Collect configuration in the browser. VGS credentials must never be exposed to the browser or committed. Configure VGS Collect domain/origin restrictions in the VGS dashboard. Do not route an alias to a card processor until that processor's VGS outbound route, destination allow-list, field mappings, and PCI scope have been reviewed and tested.
 
+## Example environment values
+
+The root `.env.example` includes these documentation placeholders:
+
+- `VGS_COLLECT_VAULT_ID` — public vault identifier used by the browser Collect integration.
+- `VGS_COLLECT_ENVIRONMENT` — VGS Collect environment, initially `sandbox`.
+- `VGS_COLLECT_SUBDOMAIN` — the vault's configured VGS subdomain.
+- `VGS_COLLECT_ALLOWED_ORIGIN` — the frontend origin to allow in the VGS dashboard.
+
+These are **frontend configuration placeholders**, not FastAPI server settings; the current FastAPI `Settings` class does not consume them. Put them in the frontend's environment configuration when wiring VGS Collect, and expose only the public values required by the browser. Keep VGS API credentials, private keys, and all provider secrets in the deployment secret manager. Do not copy a backend `.env` file into a frontend bundle.
+
+VGS outbound routes are configured and controlled in the VGS dashboard. No outbound route ID, destination, or processor field mapping has been assumed in this repository because those details have not yet been supplied and verified.
+
 ## Endpoints
 
 - `POST /api/v1/payment-methods/tokenized` — persist a VGS alias after browser-side tokenization. Requires a valid Supabase user token and merchant ownership.
