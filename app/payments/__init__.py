@@ -1,0 +1,1 @@
+"""Secure payment lifecycle primitives."""
