@@ -1,8 +1,8 @@
 # Everpay FastAPI
 
-FastAPI backend foundation for Everpay Platform OS. This service is designed to run alongside the existing React/Vite frontend and Supabase functions; it does not replace either application.
+FastAPI backend for Everpay Platform OS. It runs alongside the existing React/Vite frontend and Supabase functions; it does not replace either application.
 
-## Architecture boundary
+## Architecture
 
 - **Supabase Auth** validates user access tokens; Supabase continues to own authentication and user/profile/application data.
 - **CockroachDB** is the financial system of record. The payment-intent and VGS-alias tables are added through a separate, reviewed migration; the app does not create schema at startup.
@@ -10,20 +10,19 @@ FastAPI backend foundation for Everpay Platform OS. This service is designed to 
 - **VGS** remains the tokenization boundary. Do not send or persist raw PAN/CVV through this API.
 - **DigitalOcean** is staging; **AWS** is production. Deployments and secrets are managed outside this repository.
 
-## Implemented endpoints
+## Endpoints
 
 | Endpoint | Purpose |
 |---|---|
 | GET / | Service identity |
 | GET /health/live | Process liveness |
-| GET /health/ready | CockroachDB/Redis readiness when configured |
-| GET /api/v1/me | Validated Supabase identity (Bearer token required) |
-| GET /api/v1/providers | Authenticated read-only provider adapter coverage catalog |
-| POST /api/v1/payment-methods/tokenized | Store browser-tokenized VGS alias for an owned merchant |
-| POST /api/v1/payment-intents | Create a durable, merchant-scoped idempotent payment intent |
-| GET /api/v1/payment-intents/{id} | Retrieve an owned merchant payment intent |
+| GET /health/ready | CockroachDB/Redis readiness |
+| GET /v1/me | Validated Supabase identity |
+| POST /v1/compliance/didit/sdk-token | Authenticated, transaction-bound Didit device token |
+| GET /v1/compliance/didit/transactions/{transaction_id} | Owner-scoped current screening status |
+| POST /v1/compliance/didit/webhook | Didit signed webhook receiver (hidden from public OpenAPI) |
 
-Interactive docs are available at /docs outside production. They are disabled when APP_ENV=production.
+Interactive docs are available at /docs outside production and disabled in production.
 
 ## Provider adapter port
 
@@ -47,13 +46,29 @@ Card details must be collected by VGS Collect in the browser and tokenized direc
 6. Start the scheduler only when approved periodic tasks have been added with `celery -A app.worker.celery_app beat --loglevel=INFO`.
 
 The legacy `main:app` import remains supported for deployments that still use the original module path.
+## Didit transaction monitoring
 
-## Container
+See docs/DIDIT_TRANSACTION_MONITORING.md for the server lane, device lane, webhook verification, CockroachDB migration, and decision-handling requirements. Apply migrations/20261124_001_didit_transaction_monitoring.sql before enabling the integration. Set DIDIT_API_KEY and DIDIT_WEBHOOK_SECRET only in the backend environment or secret manager. Local development keeps common application settings in ignored .env and Didit credentials in ignored .env.local.
+
+The server lane is a backend service method, not a public client endpoint. Call it only after the payment/ledger/payout service has loaded and validated the source transaction. Device SDK tokens are minted only for a pre-registered transaction belonging to the authenticated user.
+
+## Run locally
 
 Build with `docker build -t everpay-api .` and run with required environment variables supplied by your secret manager/orchestrator. The image runs as a non-root user and has a liveness health check.
 
 ## Tests
 
 Run `pytest -q`. Database migration and provider sandbox tests must be run in the relevant deployment environment before enabling payment dispatch.
+1. Use Python 3.12 and install dependencies with pip install -r requirements.txt.
+2. Copy .env.example to .env for common application settings. Keep DIDIT_API_KEY and DIDIT_WEBHOOK_SECRET in .env.local (the Didit settings loader reads both files). Never commit either file.
+3. Apply the approved CockroachDB migrations in order.
+4. Start the API with uvicorn app.main:app --reload --port 8000.
+5. Start a worker in a separate process with celery -A app.worker.celery_app worker --loglevel=INFO.
 
-No database tables are created automatically. No raw card data is stored. No provider credentials belong in source control.
+## Tests
+
+Run pytest -q.
+
+## Financial route boundary
+
+Existing Platform OS contracts include charge, refund, payout, merchant summary, treasury liquidity, rate limits and adaptive rate limits. This repository does not fake success for those operations. Durable financial endpoints require the current approved CockroachDB schema, Supabase merchant authorization model, provider contracts, idempotency, reconciliation and webhook semantics. See docs/IMPLEMENTATION_BOUNDARIES.md.

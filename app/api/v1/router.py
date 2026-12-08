@@ -2,8 +2,10 @@ from fastapi import APIRouter, Depends
 from app.core.auth import get_current_user
 from app.providers.registry import PROVIDER_COVERAGE
 from app.payments.router import router as payments_router
+from app.api.v1.didit import router as didit_router
 
 router = APIRouter()
+router.include_router(didit_router)
 
 @router.get("/me", tags=["identity"])
 async def who_am_i(user: dict = Depends(get_current_user)):
