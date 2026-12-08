@@ -45,6 +45,17 @@ async def create_intent(*, merchant_id: str, amount: Decimal, currency: str, pay
                "metadata": metadata}
     fingerprint = request_fingerprint(payload)
     async with engine.begin() as conn:
+        # Idempotent replay is resolved before mutable payment-method state is checked.
+        existing = (await conn.execute(text("""
+            SELECT id, merchant_id, amount, currency, payment_method, payment_method_id,
+                   status, processor, provider_reference, created_at, updated_at, request_fingerprint
+            FROM fastapi_payment_intents WHERE merchant_id=:merchant_id AND idempotency_key=:idempotency_key
+        """), {"merchant_id": merchant_id, "idempotency_key": idempotency_key})).mappings().first()
+        if existing:
+            if existing["request_fingerprint"] != fingerprint:
+                raise HTTPException(status_code=409, detail="Idempotency key was already used with a different request")
+            result = dict(existing); result.pop("request_fingerprint", None)
+            return result, False
         if payment_method_id:
             method = (await conn.execute(text("""
                 SELECT id, customer_reference FROM fastapi_vaulted_payment_methods
