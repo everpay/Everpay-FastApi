@@ -5,8 +5,8 @@ FastAPI backend foundation for Everpay Platform OS. This service is designed to 
 ## Architecture boundary
 
 - **Supabase Auth** validates user access tokens; Supabase continues to own authentication and user/profile/application data.
-- **CockroachDB** is the financial system of record. This branch adds explicit, reviewed payment-intent and vaulted-alias tables through a separate migration; it does not create schema at application startup.
-- **Celery + Redis** provide background task execution. Celery Beat is configured but financial/outbox schedules are intentionally absent until the approved operational contract is available.
+- **CockroachDB** is the financial system of record. The payment-intent and VGS-alias tables are added through a separate, reviewed migration; the app does not create schema at startup.
+- **Celery + Redis** provide background task execution. Celery Beat is configured but financial/outbox schedules are intentionally absent until the approved schema and operational contract are available.
 - **VGS** remains the tokenization boundary. Do not send or persist raw PAN/CVV through this API.
 - **DigitalOcean** is staging; **AWS** is production. Deployments and secrets are managed outside this repository.
 
@@ -23,9 +23,13 @@ FastAPI backend foundation for Everpay Platform OS. This service is designed to 
 | POST /api/v1/payment-intents | Create a durable, merchant-scoped idempotent payment intent |
 | GET /api/v1/payment-intents/{id} | Retrieve an owned merchant payment intent |
 
+Interactive docs are available at /docs outside production. They are disabled when APP_ENV=production.
+
 ## Provider adapter port
 
-The first direct hosted-payment adapters from the supplied Everpay OS archive are implemented in `app/providers/adapters`: Bounce, Cregis, Tylt Open Banking, Paygate10, MakaPay and SmartFastPay. Missing credentials fail closed; the OS's local simulation paths are not carried over. See [docs/PROVIDER_ADAPTER_PORT.md](docs/PROVIDER_ADAPTER_PORT.md).
+The first direct hosted-payment adapters from the supplied Everpay OS archive are implemented in `app/providers/adapters`: Bounce, Cregis, Tylt Open Banking, Paygate10, MakaPay and SmartFastPay. The port preserves provider-specific request shapes, signing, idempotency headers and redirect/pending semantics where the source archive documents them. Missing credentials fail closed; the OS's local simulation paths are not carried over.
+
+See [docs/PROVIDER_ADAPTER_PORT.md](docs/PROVIDER_ADAPTER_PORT.md) for the source-to-port map and providers that remain disabled. Providers whose OS implementation delegates to Supabase Edge Functions are not silently called from FastAPI.
 
 ## VGS and payment lifecycle
 
@@ -40,6 +44,13 @@ Card details must be collected by VGS Collect in the browser and tokenized direc
 3. Copy `.env.example` to `.env` and set Supabase URL/key, CockroachDB URL, Redis URL, exact CORS origins and sandbox provider credentials as needed.
 4. Start the API with `uvicorn app.main:app --reload --port 8000`.
 5. Start a worker in a separate process with `celery -A app.worker.celery_app worker --loglevel=INFO`.
+6. Start the scheduler only when approved periodic tasks have been added with `celery -A app.worker.celery_app beat --loglevel=INFO`.
+
+The legacy `main:app` import remains supported for deployments that still use the original module path.
+
+## Container
+
+Build with `docker build -t everpay-api .` and run with required environment variables supplied by your secret manager/orchestrator. The image runs as a non-root user and has a liveness health check.
 
 ## Tests
 
