@@ -15,17 +15,34 @@ class DiditVerificationRepository:
             raise DiditVerificationRepositoryError("CockroachDB is not configured")
         return engine
 
+    async def current_case(self, subject_id: str, entity_type: str) -> dict[str, Any] | None:
+        async with self._engine().connect() as conn:
+            row = (await conn.execute(text("""
+                SELECT case_id, entity_type, status, didit_session_id, verification_url
+                FROM didit_verification_cases
+                WHERE subject_id=:subject_id AND entity_type=:entity_type
+                ORDER BY CASE WHEN status IN ('EXPIRED', 'ABANDONED', 'KYC_EXPIRED')
+                              THEN 1 ELSE 0 END, created_at DESC, case_id DESC
+                LIMIT 1
+            """), {"subject_id": subject_id, "entity_type": entity_type})).mappings().first()
+            return dict(row) if row else None
+
     async def reserve_case(self, *, case_id: str, subject_id: str, entity_type: str,
-                           vendor_data: str, workflow_id: str) -> None:
+                           vendor_data: str, workflow_id: str) -> bool:
         async with self._engine().begin() as conn:
-            await conn.execute(text("""
+            result = await conn.execute(text("""
                 INSERT INTO didit_verification_cases
                     (case_id, subject_id, entity_type, vendor_data, workflow_id,
                      status, created_at, updated_at)
                 VALUES (:case_id, :subject_id, :entity_type, :vendor_data, :workflow_id,
                         'SUBMITTING', now(), now())
+                ON CONFLICT (subject_id, entity_type)
+                    WHERE status NOT IN ('EXPIRED', 'ABANDONED', 'KYC_EXPIRED')
+                DO NOTHING RETURNING case_id
             """), {"case_id": case_id, "subject_id": subject_id, "entity_type": entity_type,
                     "vendor_data": vendor_data, "workflow_id": workflow_id})
+
+            return result.first() is not None
 
     async def attach_session(self, case_id: str, result: dict[str, Any]) -> None:
         session_id = result.get("session_id")

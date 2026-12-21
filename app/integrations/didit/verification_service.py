@@ -6,6 +6,10 @@ from app.integrations.didit.config import didit_settings
 from app.integrations.didit.verification_repository import DiditVerificationRepository
 
 
+class CaseInProgress(RuntimeError):
+    """No new submission while a decision or reconciliation is outstanding."""
+
+
 class DiditVerificationService:
     def __init__(self, client: DiditClient | None = None,
                  repository: DiditVerificationRepository | None = None):
@@ -18,11 +22,19 @@ class DiditVerificationService:
             raise RuntimeError(f"Didit {entity_type} verification workflow is not configured")
         case_id = str(uuid4())
         prefix = "epu_" if entity_type == "individual" else "epb_"
-        vendor_data = prefix + hashlib.sha256(subject_id.encode("utf-8")).hexdigest()[:40]
-        await self.repository.reserve_case(
+        vendor_data = prefix + hashlib.sha256(case_id.encode("utf-8")).hexdigest()[:40]
+        reserved = await self.repository.reserve_case(
             case_id=case_id, subject_id=subject_id, entity_type=entity_type,
             vendor_data=vendor_data, workflow_id=workflow_id,
         )
+        if not reserved:
+            current = await self.repository.current_case(subject_id, entity_type)
+            if (current and current["status"] in {"NOT_STARTED", "IN_PROGRESS", "AWAITING_USER"}
+                    and current["didit_session_id"] and current["verification_url"]):
+                return {"case_id": str(current["case_id"]), "session_id": current["didit_session_id"],
+                        "verification_url": current["verification_url"], "status": current["status"],
+                        "provider": "didit", "entity_type": entity_type}
+            raise CaseInProgress("Check the existing verification case before retrying")
         payload: dict[str, Any] = {"workflow_id": workflow_id, "vendor_data": vendor_data}
         # Didit webhooks are configured as a destination in the Didit application.
         # Never use a browser-supplied redirect URL as a webhook destination.

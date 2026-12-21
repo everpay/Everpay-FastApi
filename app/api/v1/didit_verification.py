@@ -1,4 +1,5 @@
 import hashlib
+from uuid import UUID
 import hmac
 import json
 from datetime import datetime, timezone
@@ -12,7 +13,7 @@ from app.integrations.didit.config import didit_settings
 from app.integrations.didit.verification_repository import DiditVerificationRepository
 from app.integrations.didit.verification_schemas import DiditKycSessionRequest, DiditKybSessionRequest
 from app.integrations.aiprise.config import aiprise_settings
-from app.integrations.didit.verification_service import DiditVerificationService
+from app.integrations.didit.verification_service import CaseInProgress, DiditVerificationService
 from app.api.v1.didit import canonicalize_webhook, verify_didit_signature
 
 router = APIRouter(prefix="/compliance/didit", tags=["compliance - Didit KYC/KYB"])
@@ -56,6 +57,17 @@ async def _authorize_business(user: dict[str, Any], business_id: str) -> None:
         raise HTTPException(status_code=403, detail="Not authorized for this business")
 
 
+@router.get("/kyc/current")
+async def current_kyc(user: dict[str, Any] = Depends(get_current_user)):
+    return await DiditVerificationRepository().current_case(_subject_id(user), "individual")
+
+
+@router.get("/kyb/businesses/{business_id}/current")
+async def current_kyb(business_id: UUID, user: dict[str, Any] = Depends(get_current_user)):
+    await _authorize_business(user, str(business_id))
+    return await DiditVerificationRepository().current_case(str(business_id), "business")
+
+
 @router.post("/kyc/sessions")
 async def create_kyc_session(body: DiditKycSessionRequest, user: dict[str, Any] = Depends(get_current_user)):
     if not didit_settings.didit_kyc_workflow_id:
@@ -67,23 +79,27 @@ async def create_kyc_session(body: DiditKycSessionRequest, user: dict[str, Any] 
         )
     except DiditAPIError as exc:
         raise HTTPException(status_code=502, detail="Didit KYC session could not be created; reconcile before retrying") from exc
+    except CaseInProgress as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.post("/kyb/businesses/{business_id}/sessions")
-async def create_kyb_session(business_id: str, body: DiditKybSessionRequest,
+async def create_kyb_session(business_id: UUID, body: DiditKybSessionRequest,
                               user: dict[str, Any] = Depends(get_current_user)):
-    await _authorize_business(user, business_id)
+    await _authorize_business(user, str(business_id))
     if not didit_settings.didit_kyb_workflow_id:
         raise HTTPException(status_code=503, detail="Primary Didit KYB workflow is not configured")
     try:
         return await DiditVerificationService().create_session(
-            subject_id=business_id, entity_type="business",
+            subject_id=str(business_id), entity_type="business",
             workflow_id=didit_settings.didit_kyb_workflow_id, language=body.language,
         )
     except DiditAPIError as exc:
         raise HTTPException(status_code=502, detail="Didit KYB session could not be created; reconcile before retrying") from exc
+    except CaseInProgress as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 

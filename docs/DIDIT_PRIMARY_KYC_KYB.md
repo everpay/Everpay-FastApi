@@ -94,3 +94,19 @@ The Platform OS client exposes:
 - `fastapi.compliance.didit.getPrimaryProviderStatus()`
 
 Open the returned `verification_url` in the onboarding flow. Poll case status or refresh after the user returns; signed Didit webhooks remain the primary status synchronization path.
+
+## Session recovery and rollout
+
+Apply `migrations/20261221_001_didit_active_case.sql` before updating the service.
+The partial unique index reserves one active case per subject and entity type.
+If existing cases conflict, stop and reconcile them with compliance before retrying the migration.
+Do not discard unresolved cases or create replacements for declined checks.
+
+Authenticated clients resume through `GET /v1/compliance/didit/kyc/current` or
+`GET /v1/compliance/didit/kyb/businesses/{business_id}/current`. A successful
+empty result is JSON null. A failed lookup must not trigger session creation.
+Only expired or abandoned sessions allow a new reservation. A repeat POST
+returns the existing resumable link or HTTP 409 for a blocked case. For
+ambiguous submissions, wait for the signed webhook or reconcile with the
+provider before allowing another attempt. The provider result remains
+separate from Everpay's merchant approval and payout gate.
