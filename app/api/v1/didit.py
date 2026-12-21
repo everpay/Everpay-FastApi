@@ -107,7 +107,7 @@ async def get_user_transaction_screening(transaction_id: str, user: dict[str, An
         "status": record["status"],
         "action_required": record["action_required"],
         "travel_rule_status": record["travel_rule_status"],
-        "updated_at": record["updated_at"],
+        "updated_at": record["updated_at"].isoformat(),
     }, headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"})
 
 @router.post("/webhook", include_in_schema=False)
