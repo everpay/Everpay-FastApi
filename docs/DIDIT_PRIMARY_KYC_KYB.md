@@ -82,7 +82,7 @@ Provider decisions are not payment authorization. Payment and payout release con
 
 ## Data handling
 
-The integration stores Everpay case correlation, Didit session ID, hosted URL, status and a minimized decision summary (warnings and selected feature statuses). It does not persist raw identity documents, biometric media or full Didit decision payloads. Vendor data is a stable pseudonymous hash of the internal subject/business identifier.
+The integration stores Everpay case correlation, Didit session ID, hosted URL, status and a minimized decision summary (warnings and selected feature statuses). It does not persist raw identity documents, biometric media or full Didit decision payloads. New sessions use a pseudonymous hash of the case ID so each attempt has distinct vendor data.
 
 ## Frontend
 
@@ -110,3 +110,13 @@ returns the existing resumable link or HTTP 409 for a blocked case. For
 ambiguous submissions, wait for the signed webhook or reconcile with the
 provider before allowing another attempt. The provider result remains
 separate from Everpay's merchant approval and payout gate.
+
+When Didit rejects session creation with HTTP 401, 403 or 422, the service
+marks the empty reservation `ABANDONED`. Correct the configuration or input
+before retrying. An attached session or webhook takes precedence over the
+rejection. Other errors remain subject to reconciliation.
+
+If a later attempt exists, a conflicting decision on the old session leaves
+its closed status intact. Review rows with
+`last_error = 'RECONCILIATION_REQUIRED: superseded session decision'` and compare
+their `decision_summary` with the current case before resolving the conflict.

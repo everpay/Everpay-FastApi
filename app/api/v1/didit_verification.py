@@ -13,7 +13,7 @@ from app.integrations.didit.config import didit_settings
 from app.integrations.didit.verification_repository import DiditVerificationRepository
 from app.integrations.didit.verification_schemas import DiditKycSessionRequest, DiditKybSessionRequest
 from app.integrations.aiprise.config import aiprise_settings
-from app.integrations.didit.verification_service import CaseInProgress, DiditVerificationService
+from app.integrations.didit.verification_service import CaseInProgress, DiditVerificationService, SessionRejected
 from app.api.v1.didit import canonicalize_webhook, verify_didit_signature
 
 router = APIRouter(prefix="/compliance/didit", tags=["compliance - Didit KYC/KYB"])
@@ -77,6 +77,8 @@ async def create_kyc_session(body: DiditKycSessionRequest, user: dict[str, Any] 
             subject_id=_subject_id(user), entity_type="individual",
             workflow_id=didit_settings.didit_kyc_workflow_id, language=body.language,
         )
+    except SessionRejected as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except DiditAPIError as exc:
         raise HTTPException(status_code=502, detail="Didit KYC session could not be created; reconcile before retrying") from exc
     except CaseInProgress as exc:
@@ -96,6 +98,8 @@ async def create_kyb_session(business_id: UUID, body: DiditKybSessionRequest,
             subject_id=str(business_id), entity_type="business",
             workflow_id=didit_settings.didit_kyb_workflow_id, language=body.language,
         )
+    except SessionRejected as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except DiditAPIError as exc:
         raise HTTPException(status_code=502, detail="Didit KYB session could not be created; reconcile before retrying") from exc
     except CaseInProgress as exc:

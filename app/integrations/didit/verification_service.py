@@ -10,6 +10,10 @@ class CaseInProgress(RuntimeError):
     """No new submission while a decision or reconciliation is outstanding."""
 
 
+class SessionRejected(RuntimeError):
+    """The provider rejected the request before creating a session."""
+
+
 class DiditVerificationService:
     def __init__(self, client: DiditClient | None = None,
                  repository: DiditVerificationRepository | None = None):
@@ -44,6 +48,10 @@ class DiditVerificationService:
         try:
             result = await self.client.create_verification_session(payload)
         except DiditAPIError as exc:
+            # Only explicit auth/validation failures establish that no session was created.
+            if exc.status_code in {401, 403, 422}:
+                if await self.repository.release_rejected_case(case_id, exc.status_code):
+                    raise SessionRejected("Didit rejected session creation") from exc
             await self.repository.mark_uncertain(case_id, f"HTTP_{exc.status_code}: ambiguous session create outcome")
             raise
         try:
