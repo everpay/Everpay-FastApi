@@ -1,8 +1,9 @@
 import hashlib
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 from app.integrations.didit.client import DiditAPIError, DiditClient
-from app.integrations.didit.config import didit_settings
 from app.integrations.didit.verification_repository import DiditVerificationRepository
 
 
@@ -15,6 +16,9 @@ class SessionRejected(RuntimeError):
 
 
 class DiditVerificationService:
+    STATUS_EVENTS = {"status.updated", "business.status.updated"}
+    RESUMABLE = {"NOT_STARTED", "IN_PROGRESS", "AWAITING_USER"}
+
     def __init__(self, client: DiditClient | None = None,
                  repository: DiditVerificationRepository | None = None):
         self.client = client or DiditClient()
@@ -33,7 +37,15 @@ class DiditVerificationService:
         )
         if not reserved:
             current = await self.repository.current_case(subject_id, entity_type)
-            if (current and current["status"] in {"NOT_STARTED", "IN_PROGRESS", "AWAITING_USER"}
+            if current and current.get("didit_session_id"):
+                # Retry a pending lookup if the first replay failed after attachment.
+                if await self.replay_pending_events(current["didit_session_id"]):
+                    current = await self.repository.current_case(subject_id, entity_type)
+            if (current and current.get("didit_session_id") and not current.get("verification_url")
+                    and current["status"] in self.RESUMABLE | {"RECONCILIATION_REQUIRED"}):
+                await self.reconcile_session(current["didit_session_id"])
+                current = await self.repository.current_case(subject_id, entity_type)
+            if (current and current["status"] in self.RESUMABLE
                     and current["didit_session_id"] and current["verification_url"]):
                 return {"case_id": str(current["case_id"]), "session_id": current["didit_session_id"],
                         "verification_url": current["verification_url"], "status": current["status"],
@@ -59,12 +71,41 @@ class DiditVerificationService:
         except Exception:
             await self.repository.mark_uncertain(case_id, "Didit returned an incomplete/unpersisted session response")
             raise
-        await self.repository.replay_pending_events(str(result["session_id"]))
+        await self.replay_pending_events(str(result["session_id"]))
+        stored = await self.repository.get_case(case_id, subject_id)
         return {"case_id": case_id, "session_id": result["session_id"],
-                "verification_url": result["url"], "status": "IN_PROGRESS",
+                "verification_url": result["url"], "status": stored["status"],
                 "provider": "didit", "entity_type": entity_type}
 
+    async def replay_pending_events(self, session_id: str) -> int:
+        events = await self.repository.pending_events(session_id)
+        if any(kind in self.STATUS_EVENTS for _, kind in events):
+            await self.reconcile_session(session_id)
+        for event_id, _ in events:
+            await self.repository.mark_webhook_processed(event_id)
+        return len(events)
+
     async def reconcile_session(self, session_id: str) -> dict[str, Any]:
-        decision = await self.client.get_verification_decision(session_id)
-        await self.repository.apply_decision(session_id, decision)
-        return decision
+        # Use last_event_at as a per-session revision. Never hold a DB lock during HTTP.
+        for _ in range(3):
+            previous = await self.repository.decision_version(session_id)
+            decision = await self.client.get_verification_decision(session_id)
+            if decision.get("session_id") != session_id or not decision.get("status"):
+                raise DiditAPIError(502, "Invalid Didit session decision")
+            url = decision.get("session_url")
+            if url is not None:
+                try:
+                    parsed = urlsplit(url) if isinstance(url, str) else None
+                    if not parsed or parsed.scheme != "https" or not parsed.hostname or len(url) > 2048:
+                        raise ValueError
+                except ValueError as exc:
+                    raise DiditAPIError(502, "Invalid Didit session URL") from exc
+            version = datetime.now(timezone.utc)
+            if previous is not None:
+                prior = datetime.fromisoformat(previous) if isinstance(previous, str) else previous
+                version = max(version, prior + timedelta(microseconds=1))
+            if await self.repository.apply_decision(
+                session_id, decision, expected_version=previous, version=version
+            ):
+                return decision
+        raise DiditAPIError(503, "Concurrent Didit decision updates; retry refresh")

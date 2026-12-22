@@ -209,17 +209,14 @@ async def didit_verification_webhook(
     event_id = str(event.get("event_id") or data.get("event_id") or hashlib.sha256(canonicalize_webhook(stable_event)).hexdigest())
     repo = DiditVerificationRepository()
     try:
-        event_at = datetime.fromtimestamp(timestamp_value, tz=timezone.utc)
         result = await repo.record_webhook_event(event_id, event_type, session_id, event)
         if result == "duplicate":
             return {"ok": True, "outcome": "duplicate"}
         if result == "pending":
             return {"ok": True, "outcome": "pending"}
-        if event_type in {"status.updated", "business.status.updated"}:
-            decision = {"status": data.get("status"), "session_kind": data.get("session_kind")}
-            applied = await repo.apply_decision(session_id, decision, event_at)
-            if not applied:
-                return {"ok": True, "outcome": "pending"}
+        if event_type in DiditVerificationService.STATUS_EVENTS:
+            # Delivery timestamps establish freshness only. Retries can arrive out of order.
+            await DiditVerificationService(repository=repo).reconcile_session(session_id)
         await repo.mark_webhook_processed(event_id)
         return {"ok": True, "outcome": "processed"}
     except Exception as exc:

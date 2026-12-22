@@ -1,4 +1,6 @@
 import asyncio
+import hmac
+import time
 import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -11,7 +13,9 @@ from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import create_engine, text
 
-from app.api.v1.didit_verification import current_kyb, current_kyc
+from app.api.v1.didit import canonicalize_webhook
+from app.api.v1.didit_verification import current_kyb, current_kyc, didit_verification_webhook
+from app.integrations.didit.config import didit_settings
 from app.integrations.didit.client import DiditAPIError
 from app.integrations.didit.verification_repository import DiditVerificationRepository
 from app.integrations.didit.verification_service import CaseInProgress, DiditVerificationService, SessionRejected
@@ -145,15 +149,18 @@ def test_superseded_decision_is_recorded_without_reactivating_case(repository, c
         assert await reserve("old")
         await repo.attach_session("old", {"session_id": "first", "url": "https://verify.didit.me/first"})
         assert not await repo.release_rejected_case("old", 401)
-        assert await repo.apply_decision("first", {"status": closed}, at(10))
+        assert await repo.apply_decision("first", {"status": closed}, expected_version=None, version=at(10))
         assert await reserve("replacement")
-        assert await repo.apply_decision("first", {"status": "IN_PROGRESS"}, at(11))
+        assert await repo.apply_decision("first", {"status": "IN_PROGRESS"}, expected_version=at(10), version=at(11))
         event = {"data": {"status": "APPROVED", "vendor_data": "old"}, "timestamp": 12}
         assert await repo.record_webhook_event("late", "status.updated", "first", event) == "received"
-        assert await repo.replay_pending_events("first") == 1
+        client = AsyncMock()
+        client.get_verification_decision.return_value = {"session_id": "first", "status": "APPROVED"}
+        assert await DiditVerificationService(client, repo).replay_pending_events("first") == 1
         assert await repo.record_webhook_event("late", "status.updated", "first", event) == "duplicate"
-        assert await repo.apply_decision("first", {"status": "DECLINED"}, at(9))
-        assert await repo.apply_decision("first", {"status": closed}, at(13))
+        assert not await repo.apply_decision("first", {"status": "DECLINED"}, expected_version=at(10), version=at(12))
+        previous = await repo.decision_version("first")
+        assert await repo.apply_decision("first", {"status": closed}, expected_version=previous, version=at(13))
         current = await repo.current_case("user", "individual")
         assert (current["case_id"], current["status"]) == ("replacement", "SUBMITTING")
         assert not await reserve("third")
@@ -203,6 +210,7 @@ def test_timeout_blocks_next_submission_until_reconciled():
 def test_repeated_create_returns_existing_session():
     repo, client = AsyncMock(), AsyncMock()
     repo.reserve_case.return_value = False
+    repo.pending_events.return_value = []
     repo.current_case.return_value = {
         "case_id": "original", "status": "IN_PROGRESS", "didit_session_id": "session",
         "verification_url": "https://verify.didit.me/test",
@@ -211,3 +219,134 @@ def test_repeated_create_returns_existing_session():
     repo.current_case.assert_awaited_once_with("user", "individual")
     assert result["case_id"] == "original"
     client.create_verification_session.assert_not_awaited()
+
+
+async def deliver(repo, service, event):
+    request = AsyncMock()
+    request.body.return_value = json.dumps(event).encode()
+    signature = hmac.digest(b"fixture", canonicalize_webhook(event), "sha256").hex()
+    with patch.object(didit_settings, "didit_verification_webhook_secret", "fixture"), \
+         patch("app.api.v1.didit_verification.DiditVerificationRepository", return_value=repo), \
+         patch("app.integrations.didit.verification_service.DiditClient", return_value=service.client):
+        return await didit_verification_webhook(request, signature)
+
+
+def test_late_delivery_and_replay_use_current_decision(repository):
+    repo, _ = repository
+    client = AsyncMock()
+    service = DiditVerificationService(client, repo)
+    client.create_verification_session.return_value = {"session_id": "s", "url": "https://verify.didit.me/s"}
+    client.get_verification_decision.return_value = {"session_id": "s", "status": "Approved"}
+
+    async def run():
+        event = {"session_id": "s", "webhook_type": "status.updated", "status": "In Progress",
+                 "event_id": "early", "timestamp": int(time.time())}
+        assert (await deliver(repo, service, event))["outcome"] == "pending"
+        assert (await service.create_session(**ARGS))["status"] == "APPROVED"
+        event.update(event_id="late", timestamp=event["timestamp"] + 1)
+        assert (await deliver(repo, service, event))["outcome"] == "processed"
+        assert (await deliver(repo, service, event))["outcome"] == "duplicate"
+        assert (await repo.current_case("user", "individual"))["status"] == "APPROVED"
+        assert client.get_verification_decision.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_refresh_discards_response_if_webhook_committed_during_lookup(repository):
+    repo, _ = repository
+    client = AsyncMock()
+    service = DiditVerificationService(client, repo)
+    client.create_verification_session.return_value = {"session_id": "s", "url": "https://verify.didit.me/s"}
+
+    async def lookup(session_id):
+        if client.get_verification_decision.await_count == 1:
+            event = {"session_id": session_id, "webhook_type": "status.updated",
+                     "status": "Declined", "timestamp": int(time.time())}
+            assert (await deliver(repo, service, event))["outcome"] == "processed"
+            return {"session_id": session_id, "status": "Approved"}
+        return {"session_id": session_id, "status": "Declined"}
+
+    async def run():
+        await service.create_session(**ARGS)
+        client.get_verification_decision.side_effect = lookup
+        assert (await service.reconcile_session("s"))["status"] == "Declined"
+        assert (await repo.current_case("user", "individual"))["status"] == "DECLINED"
+        assert client.get_verification_decision.await_count == 3
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["individual", "business"])
+def test_timeout_recovers_original_url_without_second_submission(repository, kind):
+    repo, _ = repository
+    client = AsyncMock()
+    service = DiditVerificationService(client, repo)
+    client.create_verification_session.side_effect = DiditAPIError(504, "timeout")
+    args = dict(ARGS, entity_type=kind)
+    url = "https://verify.didit.me/session/original"
+    client.get_verification_decision.return_value = {
+        "session_id": "s", "status": "Not Started", "session_url": url,
+    }
+
+    async def run():
+        with pytest.raises(DiditAPIError):
+            await service.create_session(**args)
+        payload = client.create_verification_session.call_args.args[0]
+        event = {"session_id": "s", "vendor_data": payload["vendor_data"], "timestamp": int(time.time()),
+                 "webhook_type": "status.updated" if kind == "individual" else "data.updated"}
+        assert (await deliver(repo, service, event))["outcome"] == "processed"
+        resumed = await service.create_session(**args)
+        assert resumed["verification_url"] == url
+        assert resumed["session_id"] == "s"
+        assert (await repo.current_case("user", kind))["verification_url"] == url
+        client.create_verification_session.assert_awaited_once()
+        client.get_verification_decision.assert_awaited_once_with("s")
+
+    asyncio.run(run())
+
+
+def test_failed_replay_retries_without_duplicate_session(repository):
+    repo, _ = repository
+    client = AsyncMock()
+    service = DiditVerificationService(client, repo)
+    client.create_verification_session.return_value = {"session_id": "s", "url": "https://verify.didit.me/s"}
+    client.get_verification_decision.side_effect = [
+        DiditAPIError(504, "timeout"),
+        {"session_id": "s", "status": "Declined"},
+    ]
+
+    async def run():
+        await repo.record_webhook_event("pending", "status.updated", "s", {"status": "Approved"})
+        with pytest.raises(DiditAPIError):
+            await service.create_session(**ARGS)
+        assert len(await repo.pending_events("s")) == 1
+        with pytest.raises(CaseInProgress):
+            await service.create_session(**ARGS)
+        assert (await repo.current_case("user", "individual"))["status"] == "DECLINED"
+        assert not await repo.pending_events("s")
+        client.create_verification_session.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("session_id,url", [
+    ("other", "https://verify.didit.me/other"), ("s", "http://example.invalid/s"),
+])
+def test_recovery_rejects_mismatched_session_or_insecure_url(repository, session_id, url):
+    repo, _ = repository
+    client = AsyncMock()
+    service = DiditVerificationService(client, repo)
+    client.get_verification_decision.return_value = {
+        "session_id": session_id, "status": "Not Started", "session_url": url,
+    }
+
+    async def run():
+        await repo.reserve_case(case_id="case", subject_id="user", entity_type="individual",
+                                vendor_data="vendor", workflow_id="workflow")
+        await repo.record_webhook_event("event", "status.updated", "s", {"vendor_data": "vendor"})
+        with pytest.raises(DiditAPIError):
+            await service.create_session(**ARGS)
+        assert (await repo.current_case("user", "individual"))["verification_url"] is None
+        client.create_verification_session.assert_not_awaited()
+
+    asyncio.run(run())

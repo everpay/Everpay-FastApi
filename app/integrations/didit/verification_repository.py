@@ -86,7 +86,15 @@ class DiditVerificationRepository:
                 WHERE case_id=:case_id
             """), {"case_id": case_id, "reason": reason[:500]})
 
-    async def apply_decision(self, session_id: str, decision: dict[str, Any], event_at=None) -> bool:
+    async def decision_version(self, session_id: str):
+        async with self._engine().connect() as conn:
+            return (await conn.execute(text("""
+                SELECT last_event_at FROM didit_verification_cases WHERE didit_session_id=:session_id
+            """), {"session_id": session_id})).scalar_one()
+
+    async def apply_decision(self, session_id: str, decision: dict[str, Any], *,
+                             expected_version, version) -> bool:
+        """Commit only if no other provider lookup won while this one was in flight."""
         status = str(decision.get("status") or "IN_REVIEW").upper().replace(" ", "_")
         if status not in {"NOT_STARTED","IN_PROGRESS","IN_REVIEW","APPROVED","DECLINED",
                           "EXPIRED","ABANDONED","KYC_EXPIRED","RESUBMITTED","AWAITING_USER"}:
@@ -106,7 +114,8 @@ class DiditVerificationRepository:
             "feature_statuses": _feature_statuses(decision),
             "decision_at": decision.get("decision_at") or decision.get("updated_at"),
         }
-        params = {"session_id": session_id, "status": status, "summary": json.dumps(summary), "event_at": event_at}
+        params = {"session_id": session_id, "status": status, "summary": json.dumps(summary), "version": version,
+                  "expected": expected_version, "url": decision.get("session_url")}
         async with self._engine().begin() as conn:
             # Keep a late decision for review without putting the old case back in
             # the active unique index. Include replacements that have since expired.
@@ -114,12 +123,12 @@ class DiditVerificationRepository:
                 conflict = await conn.execute(text("""
                     UPDATE didit_verification_cases AS prior
                     SET decision_summary=CAST(:summary AS JSONB),
-                        last_event_at=COALESCE(:event_at, last_event_at),
+                        last_event_at=:version,
                         last_error='RECONCILIATION_REQUIRED: superseded session decision',
                         updated_at=now()
                     WHERE prior.didit_session_id=:session_id
                       AND prior.status IN ('EXPIRED', 'ABANDONED', 'KYC_EXPIRED')
-                      AND (prior.last_event_at IS NULL OR :event_at IS NULL OR prior.last_event_at <= :event_at)
+                      AND prior.last_event_at IS NOT DISTINCT FROM :expected
                       AND EXISTS (
                           SELECT 1 FROM didit_verification_cases AS other
                           WHERE other.subject_id=prior.subject_id AND other.entity_type=prior.entity_type
@@ -133,20 +142,22 @@ class DiditVerificationRepository:
                     return True
             result = await conn.execute(text("""
                 UPDATE didit_verification_cases
-                SET status=:status, decision_summary=CAST(:summary AS JSONB),
-                    last_event_at=COALESCE(:event_at, last_event_at),
+                SET status=:status, verification_url=COALESCE(verification_url, :url),
+                    decision_summary=CAST(:summary AS JSONB),
+                    last_event_at=:version,
                     last_error=NULL, updated_at=now()
                 WHERE didit_session_id=:session_id
                   AND (last_error IS NULL OR last_error <> 'RECONCILIATION_REQUIRED: superseded session decision')
-                  AND (:event_at IS NULL OR last_event_at IS NULL OR last_event_at <= :event_at)
+                  AND last_event_at IS NOT DISTINCT FROM :expected
             """), params)
             if result.rowcount == 1:
                 return True
-            # A zero-row update can mean an out-of-order stale event, not an unknown session.
-            exists = (await conn.execute(text("""
+            # A superseded case stays closed even if another closed status arrives.
+            return bool((await conn.execute(text("""
                 SELECT 1 FROM didit_verification_cases WHERE didit_session_id=:session_id
-            """), {"session_id": session_id})).first()
-            return exists is not None
+                  AND last_event_at IS NOT DISTINCT FROM :expected
+                  AND last_error='RECONCILIATION_REQUIRED: superseded session decision'
+            """), params)).first())
 
     async def get_case(self, case_id: str, subject_id: str) -> dict[str, Any] | None:
         async with self._engine().connect() as conn:
@@ -198,33 +209,13 @@ class DiditVerificationRepository:
                 WHERE event_id=:event_id
             """), {"event_id": event_id})
 
-    async def replay_pending_events(self, session_id: str) -> int:
+    async def pending_events(self, session_id: str):
         async with self._engine().connect() as conn:
-            rows = (await conn.execute(text("""
-                SELECT event_id, event_type, payload FROM didit_verification_webhook_events
+            return (await conn.execute(text("""
+                SELECT event_id, event_type FROM didit_verification_webhook_events
                 WHERE didit_session_id=:session_id AND processing_status='PENDING'
                 ORDER BY received_at ASC LIMIT 100
             """), {"session_id": session_id})).all()
-        count = 0
-        for event_id, event_type, payload in rows:
-            if isinstance(payload, str):
-                payload = json.loads(payload)
-            data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-            timestamp = payload.get("timestamp")
-            event_at = None
-            if isinstance(timestamp, str):
-                from datetime import datetime, timezone
-                event_at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-                if event_at.tzinfo is None:
-                    event_at = event_at.replace(tzinfo=timezone.utc)
-            elif isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
-                from datetime import datetime, timezone
-                event_at = datetime.fromtimestamp(float(timestamp), tz=timezone.utc)
-            if event_type in {"status.updated", "business.status.updated"}:
-                await self.apply_decision(session_id, data, event_at)
-            await self.mark_webhook_processed(str(event_id))
-            count += 1
-        return count
 
 
 def _feature_statuses(decision: dict[str, Any]) -> dict[str, str]:
