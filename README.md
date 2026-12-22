@@ -24,6 +24,28 @@ FastAPI backend for Everpay Platform OS. It runs alongside the existing React/Vi
 
 Interactive docs are available at /docs outside production and disabled in production.
 
+## Didit identity and business verification
+
+Apply the transaction monitoring migration first, then
+`migrations/20261124_003_didit_kyc_kyb.sql` and
+`migrations/20261221_001_didit_active_case.sql` in order. Resolve duplicate active
+cases manually before creating the unique index. Keep session creation disabled
+until both migrations are verified.
+
+Use the matching Platform OS Supabase URL and anon key for each environment.
+Allow its merchant app origin in `CORS_ORIGINS` (JSON array). The business
+routes use the authenticated caller’s bearer token and require a matching
+`merchants.user_id` under RLS. Configure `DIDIT_API_KEY`, `DIDIT_KYC_WORKFLOW_ID`,
+`DIDIT_KYB_WORKFLOW_ID` and `DIDIT_VERIFICATION_WEBHOOK_SECRET` on the server.
+Point verification webhooks at `/v1/compliance/didit/verification-webhook`.
+
+Under `/v1/compliance/didit`, use GET on `/kyc/current` or
+`/kyb/businesses/{business_id}/current` before POST to the corresponding
+`/sessions` path. Resume the returned URL for an existing active session.
+For a provider refresh, POST to `/verification-cases/{case_id}/refresh` or
+`/kyb/businesses/{business_id}/cases/{case_id}/refresh`. Reconcile uncertain
+creations before retrying. These decisions do not grant payout access.
+
 ## Didit transaction monitoring
 
 See docs/DIDIT_TRANSACTION_MONITORING.md for the server lane, device lane, webhook verification, CockroachDB migration, and decision-handling requirements. Apply migrations/20261124_001_didit_transaction_monitoring.sql before enabling the integration. Set DIDIT_API_KEY and DIDIT_WEBHOOK_SECRET only in the backend environment or secret manager. Local development keeps common application settings in ignored .env and Didit credentials in ignored .env.local.
